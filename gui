@@ -758,13 +758,3 @@ end
 _G.ShowErrorNotification = function(title, message, duration)
     createNotification(title, message, duration, "error")
 end
-
--- Demo with stacking system
-wait(1)
-createNotification("Nameless Hub", "First notification - improved positioning!", 8, "success")
-
-wait(2)
-createNotification("Second Notification", "Stack expands when clicked, last timer pauses", 8, "info")
-
-wait(2)
-createNotification("Third Notification", "Only last notification has active timer", 8, "warning")
