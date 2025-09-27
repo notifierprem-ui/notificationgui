@@ -1,0 +1,770 @@
+-- Адаптивная система уведомлений Nameless Hub v2 (Мобильная версия) - Стекинг система
+-- Поместите этот скрипт в StarterPlayerScripts или StarterGui
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TextService = game:GetService("TextService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- Получение размера экрана для адаптивности
+local camera = workspace.CurrentCamera
+local screenSize = camera.ViewportSize
+
+-- Создание главного ScreenGui
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "NotificationSystem"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+-- Состояние системы уведомлений
+local isStackExpanded = false -- показывает, развернут ли стек уведомлений
+
+-- Адаптивные размеры с учетом мобильных устройств
+local function getAdaptiveSize()
+    local baseWidth = 450 -- увеличена ширина
+    local baseMinHeight = 70 -- уменьшена высота
+    
+    -- Определение типа устройства
+    local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+    
+    -- Масштабирование для разных устройств
+    local scaleX, scaleY
+    if isMobile then
+        -- Для мобильных устройств более агрессивное масштабирование
+        scaleX = math.min(1.2, math.max(0.6, screenSize.X / 1000))
+        scaleY = math.min(1.2, math.max(0.6, screenSize.Y / 800))
+    else
+        scaleX = math.min(1.5, math.max(0.8, screenSize.X / 1920))
+        scaleY = math.min(1.5, math.max(0.8, screenSize.Y / 1080))
+    end
+    
+    local avgScale = (scaleX + scaleY) / 2
+    
+    return {
+        width = math.floor(baseWidth * avgScale),
+        minHeight = math.floor(baseMinHeight * avgScale),
+        scale = avgScale,
+        isMobile = isMobile
+    }
+end
+
+-- Функция для расчета размера текста
+local function calculateTextSize(text, fontSize, fontType, maxWidth, maxHeight)
+    if not text or text == "" then
+        return Vector2.new(0, 0)
+    end
+    
+    local success, textSize = pcall(function()
+        return TextService:GetTextSize(text, fontSize, fontType, Vector2.new(maxWidth, maxHeight))
+    end)
+    
+    if success then
+        return textSize
+    else
+        -- Фолбэк если TextService не работает
+        local estimatedHeight = math.ceil(#text / (maxWidth / (fontSize * 0.6))) * fontSize * 1.2
+        return Vector2.new(maxWidth, math.min(estimatedHeight, maxHeight))
+    end
+end
+
+-- Массив для хранения активных уведомлений и их данных
+local activeNotifications = {}
+local notificationData = {} -- хранит таймеры и прогресс бары
+
+-- Глобальная функция удаления одного уведомления (для лимита)
+local function globalRemoveSingle(notification)
+    for i, notif in ipairs(activeNotifications) do
+        if notif == notification then
+            table.remove(activeNotifications, i)
+            break
+        end
+    end
+    
+    -- Удаляем данные уведомления
+    if notificationData[notification] then
+        if notificationData[notification].progressTween then
+            notificationData[notification].progressTween:Destroy()
+        end
+        notificationData[notification] = nil
+    end
+    
+    -- Анимация исчезновения (уменьшение и движение вверх)
+    local adaptiveSize = getAdaptiveSize()
+    local finalX = (screenSize.X - adaptiveSize.width) / 2
+    local finalHeight = notification.Size.Y.Offset
+    local exitScale = 0.7
+    local shrinkTween = TweenService:Create(
+        notification,
+        TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.In),
+        {
+            Position = UDim2.new(0, finalX + (adaptiveSize.width * (1 - exitScale) / 2), 0, -finalHeight),
+            Size = UDim2.new(0, adaptiveSize.width * exitScale, 0, finalHeight * exitScale)
+        }
+    )
+    
+    local fadeOutTween = TweenService:Create(
+        notification,
+        TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.In),
+        {BackgroundTransparency = 1}
+    )
+    
+    -- Также скрываем все дочерние элементы
+    for _, child in pairs(notification:GetDescendants()) do
+        if child:IsA("GuiObject") then
+            TweenService:Create(
+                child,
+                TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.In),
+                {BackgroundTransparency = 1}
+            ):Play()
+            
+            if child:IsA("TextLabel") or child:IsA("TextButton") then
+                TweenService:Create(
+                    child,
+                    TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.In),
+                    {TextTransparency = 1}
+                ):Play()
+            end
+        end
+    end
+    
+    shrinkTween:Play()
+    fadeOutTween:Play()
+    shrinkTween.Completed:Connect(function()
+        notification:Destroy()
+        updateNotificationPositions()
+    end)
+end
+
+-- Глобальная функция удаления всех уведомлений
+local function globalRemoveAllNotifications()
+    for _, notification in ipairs(activeNotifications) do
+        if notification and notification.Parent then
+            -- Удаляем данные уведомления
+            if notificationData[notification] then
+                if notificationData[notification].progressTween then
+                    notificationData[notification].progressTween:Destroy()
+                end
+                notificationData[notification] = nil
+            end
+            
+            local adaptiveSize = getAdaptiveSize()
+            local finalX = (screenSize.X - adaptiveSize.width) / 2
+            local finalHeight = notification.Size.Y.Offset
+            local exitScale = 0.7
+            local shrinkTween = TweenService:Create(
+                notification,
+                TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.In),
+                {
+                    Position = UDim2.new(0, finalX + (adaptiveSize.width * (1 - exitScale) / 2), 0, -finalHeight),
+                    Size = UDim2.new(0, adaptiveSize.width * exitScale, 0, finalHeight * exitScale)
+                }
+            )
+            
+            local fadeOutTween = TweenService:Create(
+                notification,
+                TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.In),
+                {BackgroundTransparency = 1}
+            )
+            
+            for _, child in pairs(notification:GetDescendants()) do
+                if child:IsA("GuiObject") then
+                    TweenService:Create(
+                        child,
+                        TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.In),
+                        {BackgroundTransparency = 1}
+                    ):Play()
+                    
+                    if child:IsA("TextLabel") or child:IsA("TextButton") then
+                        TweenService:Create(
+                            child,
+                            TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.In),
+                            {TextTransparency = 1}
+                        ):Play()
+                    end
+                end
+            end
+            
+            shrinkTween:Play()
+            fadeOutTween:Play()
+            shrinkTween.Completed:Connect(function()
+                notification:Destroy()
+            end)
+        end
+    end
+    activeNotifications = {}
+end
+
+-- Функция управления таймерами
+local function manageTimers()
+    if #activeNotifications == 0 then
+        return
+    end
+    
+    local firstNotification = activeNotifications[1]
+    local data = notificationData[firstNotification]
+    
+    if data and data.progressTween then
+        if isStackExpanded then
+            -- В развернутом режиме приостанавливаем таймер первого (нового) уведомления
+            if data.progressTween.PlaybackState == Enum.PlaybackState.Playing then
+                data.progressTween:Pause()
+            end
+        else
+            -- В стековом режиме запускаем/возобновляем таймер нового уведомления
+            data.progressTween:Play()
+        end
+    end
+end
+
+-- Функция обновления позиций уведомлений (стекинг или разворачивание)
+local function updateNotificationPositions()
+    local adaptiveSize = getAdaptiveSize()
+    local topMargin = 5 * adaptiveSize.scale -- ИЗМЕНЕНО: еще выше (было 10)
+    local spacing = 12 * adaptiveSize.scale
+    local stackOffset = 8 * adaptiveSize.scale -- смещение для стека
+    
+    if isStackExpanded then
+        -- Развернутый режим - все уведомления в ряд
+        local currentY = topMargin
+        
+        for i, notification in ipairs(activeNotifications) do
+            if notification and notification.Parent then
+                local notificationHeight = notification.Size.Y.Offset
+                local targetX = (screenSize.X - adaptiveSize.width) / 2
+                local targetPosition = UDim2.new(0, targetX, 0, currentY)
+                
+                -- ИЗМЕНЕНО: НЕ изменяем Z-порядок при разворачивании - старые уведомления остаются на своих слоях
+                -- notification.ZIndex = 10 + i -- УБРАНО
+                -- for _, child in pairs(notification:GetDescendants()) do
+                --     if child:IsA("GuiObject") then
+                --         child.ZIndex = 10 + i + 1 -- УБРАНО
+                --     end
+                -- end
+                
+                -- Анимация разворачивания
+                TweenService:Create(
+                    notification,
+                    TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                    {Position = targetPosition, BackgroundTransparency = 0}
+                ):Play()
+                
+                -- Восстанавливаем прозрачность дочерних элементов
+                for _, child in pairs(notification:GetDescendants()) do
+                    if child:IsA("GuiObject") and child.Name ~= "ProgressBar" then
+                        -- ИЗМЕНЕНО: Кнопки закрытия у старых уведомлений остаются скрытыми даже при разворачивании
+                        if child.Name == "CloseButton" and i > 1 then
+                            -- Старые кнопки закрытия остаются полностью скрытыми
+                            TweenService:Create(
+                                child,
+                                TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                                {BackgroundTransparency = 1}
+                            ):Play()
+                        else
+                            TweenService:Create(
+                                child,
+                                TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                                {BackgroundTransparency = child:GetAttribute("OriginalTransparency") or 0}
+                            ):Play()
+                        end
+                        
+                        if child:IsA("TextLabel") or child:IsA("TextButton") then
+                            -- ИЗМЕНЕНО: Текст кнопок закрытия у старых уведомлений тоже остается скрытым
+                            if child.Name == "CloseButton" and i > 1 then
+                                TweenService:Create(
+                                    child,
+                                    TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                                    {TextTransparency = 1}
+                                ):Play()
+                            else
+                                TweenService:Create(
+                                    child,
+                                    TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                                    {TextTransparency = 0}
+                                ):Play()
+                            end
+                        end
+                    end
+                end
+                
+                currentY = currentY + notificationHeight + spacing
+            end
+        end
+    else
+        -- Стекинг режим - уведомления друг за другом
+        for i, notification in ipairs(activeNotifications) do
+            if notification and notification.Parent then
+                local targetX = (screenSize.X - adaptiveSize.width) / 2 + (i - 1) * stackOffset
+                local targetY = topMargin + (i - 1) * stackOffset
+                local targetPosition = UDim2.new(0, targetX, 0, targetY)
+                
+                -- Z-порядок устанавливается только при сворачивании - самое новое уведомление сверху (больший ZIndex)
+                notification.ZIndex = 20 - i -- новые уведомления имеют больший ZIndex
+                for _, child in pairs(notification:GetDescendants()) do
+                    if child:IsA("GuiObject") then
+                        child.ZIndex = 20 - i + 1
+                    end
+                end
+                
+                -- Анимация стекинга
+                TweenService:Create(
+                    notification,
+                    TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                    {Position = targetPosition}
+                ):Play()
+                
+                -- Прозрачность: первое уведомление полностью видимое, остальные полупрозрачные
+                local transparency = i == 1 and 0 or 0.6
+                TweenService:Create(
+                    notification,
+                    TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                    {BackgroundTransparency = transparency}
+                ):Play()
+                
+                -- Устанавливаем прозрачность дочерних элементов
+                for _, child in pairs(notification:GetDescendants()) do
+                    if child:IsA("GuiObject") and child.Name ~= "ProgressBar" then
+                        -- Сохраняем оригинальную прозрачность
+                        if not child:GetAttribute("OriginalTransparency") then
+                            child:SetAttribute("OriginalTransparency", child.BackgroundTransparency)
+                        end
+                        
+                        local childTransparency = i == 1 and (child:GetAttribute("OriginalTransparency") or 0) or 0.8
+                        
+                        -- ИЗМЕНЕНО: Кнопки закрытия у старых уведомлений остаются скрытыми
+                        if child.Name == "CloseButton" and i > 1 then
+                            childTransparency = 1 -- полностью прозрачная у старых уведомлений
+                        end
+                        
+                        TweenService:Create(
+                            child,
+                            TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                            {BackgroundTransparency = childTransparency}
+                        ):Play()
+                        
+                        if child:IsA("TextLabel") or child:IsA("TextButton") then
+                            local textTransparency = i == 1 and 0 or 0.7
+                            
+                            -- ИЗМЕНЕНО: Текст кнопок закрытия у старых уведомлений тоже скрыт
+                            if child.Name == "CloseButton" and i > 1 then
+                                textTransparency = 1 -- полностью прозрачный текст у старых уведомлений
+                            end
+                            
+                            TweenService:Create(
+                                child,
+                                TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                                {TextTransparency = textTransparency}
+                            ):Play()
+                        end
+                    end
+                end
+            end
+        end
+    end
+    
+    -- Обновляем таймеры после смены позиций
+    manageTimers()
+end
+
+-- Обновление при изменении размера экрана
+camera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+    screenSize = camera.ViewportSize
+    wait(0.1) -- Небольшая задержка для стабильности
+    updateNotificationPositions()
+end)
+
+-- Функция создания уведомления с новым дизайном
+local function createNotification(title, message, duration, notificationType)
+    duration = duration or 6
+    notificationType = notificationType or "info"
+    
+    local adaptiveSize = getAdaptiveSize()
+    
+    -- Цвета и стили для разных типов
+    local typeStyles = {
+        info = {
+            color = Color3.fromRGB(59, 130, 246),
+            icon = "ℹ",
+            glowColor = Color3.fromRGB(59, 130, 246)
+        },
+        success = {
+            color = Color3.fromRGB(34, 197, 94),
+            icon = "✓",
+            glowColor = Color3.fromRGB(34, 197, 94)
+        },
+        warning = {
+            color = Color3.fromRGB(251, 191, 36),
+            icon = "⚠",
+            glowColor = Color3.fromRGB(251, 191, 36)
+        },
+        error = {
+            color = Color3.fromRGB(239, 68, 68),
+            icon = "✕",
+            glowColor = Color3.fromRGB(239, 68, 68)
+        }
+    }
+    
+    local style = typeStyles[notificationType] or typeStyles.info
+    
+    -- Расчет размеров текста с учетом отступов
+    local titleFontSize = math.floor(22 * adaptiveSize.scale)
+    local messageFontSize = math.floor(14 * adaptiveSize.scale)
+    
+    -- Отступы для расчета доступной ширины текста
+    local iconWidth = 32 * adaptiveSize.scale
+    local iconMargin = 15 * adaptiveSize.scale
+    local closeButtonSize = adaptiveSize.isMobile and (28 * adaptiveSize.scale) or (22 * adaptiveSize.scale)
+    local closeButtonMargin = 8 * adaptiveSize.scale
+    local textPadding = 15 * adaptiveSize.scale -- отступ между иконкой и текстом
+    
+    -- Доступная ширина для текста (вся ширина минус иконка, отступы и кнопка закрытия)
+    local availableTextWidth = adaptiveSize.width - iconWidth - iconMargin - closeButtonSize - closeButtonMargin - textPadding - (10 * adaptiveSize.scale)
+    
+    -- Расчет высоты заголовка
+    local titleHeight = 0
+    if title and title ~= "" then
+        local titleSize = calculateTextSize(title, titleFontSize, Enum.Font.SourceSansBold, availableTextWidth, 1000)
+        titleHeight = math.max(30 * adaptiveSize.scale, titleSize.Y + 4)
+    end
+    
+    -- Расчет высоты сообщения
+    local messageHeight = 0
+    if message and message ~= "" then
+        local messageSize = calculateTextSize(message, messageFontSize, Enum.Font.Gotham, availableTextWidth, 1000)
+        messageHeight = math.max(20 * adaptiveSize.scale, messageSize.Y + 8)
+    end
+    
+    -- Общая высота уведомления
+    local paddingTop = 12 * adaptiveSize.scale -- уменьшены отступы
+    local paddingBottom = 12 * adaptiveSize.scale
+    local progressBarHeight = 8 * adaptiveSize.scale -- уменьшена высота прогресс бара
+    
+    local totalContentHeight = titleHeight + messageHeight + (6 * adaptiveSize.scale) -- уменьшен отступ между элементами
+    local finalHeight = math.max(adaptiveSize.minHeight, totalContentHeight + paddingTop + paddingBottom + progressBarHeight)
+    
+    -- Вычисляем позицию по центру экрана
+    local finalX = (screenSize.X - adaptiveSize.width) / 2
+    local topMargin = 5 * adaptiveSize.scale -- ИЗМЕНЕНО: еще выше (было 10)
+    local finalY = topMargin -- начальная позиция для первого уведомления
+    
+    -- Размеры для анимации масштабирования
+    local finalSize = UDim2.new(0, adaptiveSize.width, 0, finalHeight)
+    local initialWidthScale = 0.6 -- ИЗМЕНЕНО: меньше по ширине изначально (было 0.7)
+    local initialHeightScale = 0.45 -- ИЗМЕНЕНО: начальная высота 0.45 (было 0.7)
+    local initialSize = UDim2.new(0, adaptiveSize.width * initialWidthScale, 0, finalHeight * initialHeightScale)
+    
+    -- Главный фрейм уведомления
+    local notificationFrame = Instance.new("TextButton") -- Меняем на TextButton для клика
+    notificationFrame.Name = "NotificationFrame"
+    notificationFrame.Size = initialSize
+    notificationFrame.Position = UDim2.new(0, finalX + (adaptiveSize.width * (1 - initialWidthScale) / 2), 0, -finalHeight) -- начинаем сверху экрана
+    notificationFrame.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+    notificationFrame.BorderSizePixel = 0
+    notificationFrame.ZIndex = 20 -- ИЗМЕНЕНО: новые уведомления получают высокий ZIndex сразу
+    notificationFrame.Text = ""
+    notificationFrame.AutoButtonColor = false
+    notificationFrame.Parent = screenGui
+    
+    -- Современные закругленные углы
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 12)
+    corner.Parent = notificationFrame
+    
+    -- Цветная обводка в зависимости от типа уведомления
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = style.color
+    stroke.Thickness = 2
+    stroke.Parent = notificationFrame
+    
+    -- Дополнительная внутренняя обводка для эффекта свечения
+    local innerStroke = Instance.new("UIStroke")
+    innerStroke.Color = style.color
+    innerStroke.Thickness = 1
+    innerStroke.Transparency = 0.6
+    innerStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    innerStroke.Parent = notificationFrame
+    
+    -- Градиентный фон
+    local gradient = Instance.new("UIGradient")
+    gradient.Color = ColorSequence.new{
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(35, 35, 40)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(28, 28, 32)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(32, 32, 37))
+    }
+    gradient.Rotation = 135
+    gradient.Parent = notificationFrame
+    
+    -- Иконка уведомления
+    local iconContainer = Instance.new("Frame")
+    iconContainer.Name = "IconContainer"
+    iconContainer.Size = UDim2.new(0, iconWidth, 0, iconWidth)
+    iconContainer.Position = UDim2.new(0, iconMargin, 0, 12 * adaptiveSize.scale) -- подстройка под новые отступы
+    iconContainer.BackgroundColor3 = style.color
+    iconContainer.BorderSizePixel = 0
+    iconContainer.ZIndex = 26
+    iconContainer.Parent = notificationFrame
+    
+    local iconCorner = Instance.new("UICorner")
+    iconCorner.CornerRadius = UDim.new(0.5, 0)
+    iconCorner.Parent = iconContainer
+    
+    -- Символ иконки
+    local iconLabel = Instance.new("TextLabel")
+    iconLabel.Size = UDim2.new(0.8, 0, 0.8, 0)
+    iconLabel.Position = UDim2.new(0.1, 0, 0.1, 0)
+    iconLabel.BackgroundTransparency = 1
+    iconLabel.Text = style.icon
+    iconLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    iconLabel.TextScaled = true
+    iconLabel.Font = Enum.Font.GothamBold
+    iconLabel.ZIndex = 27
+    iconLabel.Parent = iconContainer
+    
+    -- Позиция текста (начинается после иконки с отступом)
+    local textStartX = iconMargin + iconWidth + textPadding
+    local textStartY = paddingTop
+    
+    -- Заголовок с правильной шириной
+    if title and title ~= "" then
+        local titleLabel = Instance.new("TextLabel")
+        titleLabel.Name = "Title"
+        titleLabel.Size = UDim2.new(0, availableTextWidth, 0, titleHeight)
+        titleLabel.Position = UDim2.new(0, textStartX, 0, textStartY)
+        titleLabel.BackgroundTransparency = 1
+        titleLabel.Text = title
+        titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+        titleLabel.TextSize = titleFontSize
+        titleLabel.Font = Enum.Font.SourceSansBold
+        titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+        titleLabel.TextYAlignment = Enum.TextYAlignment.Top
+        titleLabel.TextWrapped = true
+        titleLabel.ZIndex = 26
+        titleLabel.Parent = notificationFrame
+        
+        textStartY = textStartY + titleHeight + (3 * adaptiveSize.scale) -- уменьшен отступ
+    end
+    
+    -- Сообщение с правильной шириной
+    if message and message ~= "" then
+        local messageLabel = Instance.new("TextLabel")
+        messageLabel.Name = "Message"
+        messageLabel.Size = UDim2.new(0, availableTextWidth, 0, messageHeight)
+        messageLabel.Position = UDim2.new(0, textStartX, 0, textStartY)
+        messageLabel.BackgroundTransparency = 1
+        messageLabel.Text = message
+        messageLabel.TextColor3 = Color3.fromRGB(240, 240, 240)
+        messageLabel.TextSize = messageFontSize
+        messageLabel.Font = Enum.Font.GothamBold
+        messageLabel.TextXAlignment = Enum.TextXAlignment.Left
+        messageLabel.TextYAlignment = Enum.TextYAlignment.Top
+        messageLabel.TextWrapped = true
+        messageLabel.ZIndex = 26
+        messageLabel.Parent = notificationFrame
+    end
+    
+    -- Полоса прогресса
+    local progressContainer = Instance.new("Frame")
+    progressContainer.Name = "ProgressContainer"
+    progressContainer.Size = UDim2.new(1, -20, 0, 3) -- ИЗМЕНЕНО: короче (было -16)
+    progressContainer.Position = UDim2.new(0, 10, 1, -paddingBottom + 1)  -- ИЗМЕНЕНО: ниже (было -paddingBottom -3)
+    progressContainer.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+    progressContainer.BorderSizePixel = 0
+    progressContainer.ZIndex = 25
+    progressContainer.Parent = notificationFrame
+    
+    local progressCorner = Instance.new("UICorner")
+    progressCorner.CornerRadius = UDim.new(0, 4) -- ИЗМЕНЕНО: более закругленные края (было 2)
+    progressCorner.Parent = progressContainer
+    
+    local progressBar = Instance.new("Frame")
+    progressBar.Name = "ProgressBar"
+    progressBar.Size = UDim2.new(1, 0, 1, 0)
+    progressBar.Position = UDim2.new(0, 0, 0, 0)
+    progressBar.BackgroundColor3 = style.color
+    progressBar.BorderSizePixel = 0
+    progressBar.ZIndex = 26
+    progressBar.Parent = progressContainer
+    
+    local progressBarCorner = Instance.new("UICorner")
+    progressBarCorner.CornerRadius = UDim.new(0, 4) -- ИЗМЕНЕНО: более закругленные края (было 2)
+    progressBarCorner.Parent = progressBar
+    
+    -- Кнопка закрытия
+    local closeButton = Instance.new("TextButton")
+    closeButton.Name = "CloseButton"
+    closeButton.Size = UDim2.new(0, closeButtonSize, 0, closeButtonSize)
+    closeButton.Position = UDim2.new(1, -closeButtonSize - closeButtonMargin, 0, closeButtonMargin)
+    closeButton.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+    closeButton.BackgroundTransparency = 0.3
+    closeButton.Text = "✕"
+    closeButton.TextColor3 = Color3.fromRGB(156, 163, 175)
+    closeButton.TextSize = math.floor(11 * adaptiveSize.scale)
+    closeButton.Font = Enum.Font.GothamBold
+    closeButton.BorderSizePixel = 0
+    closeButton.ZIndex = 27
+    closeButton.Parent = notificationFrame
+    
+    local closeCorner = Instance.new("UICorner")
+    closeCorner.CornerRadius = UDim.new(0, 6)
+    closeCorner.Parent = closeButton
+    
+    -- Создаем прогресс твин, но не запускаем его сразу
+    local progressTween = TweenService:Create(
+        progressBar,
+        TweenInfo.new(duration, Enum.EasingStyle.Linear),
+        {Size = UDim2.new(0, 0, 1, 0)}
+    )
+    
+    -- Подключаем событие завершения сразу при создании
+    progressTween.Completed:Connect(globalRemoveAllNotifications)
+    
+    -- Сохраняем данные уведомления
+    notificationData[notificationFrame] = {
+        progressTween = progressTween,
+        progressBar = progressBar,
+        duration = duration,
+        startTime = tick()
+    }
+    
+    -- ИЗМЕНЕНО: Добавить уведомление в НАЧАЛО массива и УДАЛИТЬ таймеры у старых уведомлений
+    table.insert(activeNotifications, 1, notificationFrame)
+    
+    -- УДАЛЯЕМ таймеры у всех старых уведомлений (кроме нового)
+    for i = 2, #activeNotifications do
+        local oldNotification = activeNotifications[i]
+        if notificationData[oldNotification] and notificationData[oldNotification].progressTween then
+            -- Уничтожаем старый таймер
+            notificationData[oldNotification].progressTween:Destroy()
+            notificationData[oldNotification].progressTween = nil
+            
+            -- Скрываем прогресс-бар старого уведомления
+            local oldProgressBar = notificationData[oldNotification].progressBar
+            if oldProgressBar then
+                TweenService:Create(
+                    oldProgressBar,
+                    TweenInfo.new(0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                    {Size = UDim2.new(0, 0, 1, 0)} -- полностью скрываем
+                ):Play()
+            end
+            
+            -- СКРЫВАЕМ кнопки закрытия у старых уведомлений
+            local oldCloseButton = oldNotification:FindFirstChild("CloseButton")
+            if oldCloseButton then
+                TweenService:Create(
+                    oldCloseButton,
+                    TweenInfo.new(0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+                    {
+                        BackgroundTransparency = 1,
+                        TextTransparency = 1,
+                        Size = UDim2.new(0, 0, 0, 0) -- уменьшаем размер до 0
+                    }
+                ):Play()
+            end
+        end
+    end
+    
+    -- ИЗМЕНЕНО: Сразу обновляем позиции без ожидания завершения анимации появления
+    spawn(function()
+        wait(0.1) -- минимальная задержка для избежания конфликтов
+        updateNotificationPositions()
+    end)
+    
+    -- Ограничение на максимальное количество уведомлений (3 штуки для стекинга)
+    if #activeNotifications > 3 then
+        -- Удаляем все лишние уведомления начиная с самого старого
+        while #activeNotifications > 3 do
+            local oldestNotification = activeNotifications[#activeNotifications]
+            globalRemoveSingle(oldestNotification)
+        end
+    end
+    
+    -- Анимация появления (сверху вниз с масштабированием - плавная без bounce)
+    local slideInTween = TweenService:Create(
+        notificationFrame,
+        TweenInfo.new(0.5, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), -- убрал Back easing, оставил плавный Quart
+        {
+            Position = UDim2.new(0, finalX, 0, finalY),
+            Size = finalSize
+        }
+    )
+    
+    -- События
+    closeButton.MouseButton1Click:Connect(function()
+        -- ИЗМЕНЕНО: Главная кнопка закрытия удаляет ВСЕ уведомления
+        globalRemoveAllNotifications()
+    end)
+    
+    -- Обработка клика по уведомлению для переключения режима стека
+    notificationFrame.MouseButton1Click:Connect(function()
+        -- Проверяем, что клик был не по кнопке закрытия
+        if #activeNotifications > 1 then
+            local newState = not isStackExpanded
+            isStackExpanded = newState
+            updateNotificationPositions()
+        end
+    end)
+    
+    -- Эффекты наведения для кнопки закрытия
+    local function onHover()
+        TweenService:Create(closeButton, TweenInfo.new(0.2), {
+            BackgroundTransparency = 0,
+            TextColor3 = Color3.fromRGB(248, 250, 252),
+            BackgroundColor3 = Color3.fromRGB(239, 68, 68)
+        }):Play()
+    end
+    
+    local function onLeave()
+        TweenService:Create(closeButton, TweenInfo.new(0.2), {
+            BackgroundTransparency = 0.3,
+            TextColor3 = Color3.fromRGB(156, 163, 175),
+            BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+        }):Play()
+    end
+    
+    closeButton.MouseEnter:Connect(onHover)
+    closeButton.MouseLeave:Connect(onLeave)
+    
+    -- Для мобильных устройств - эффект при нажатии
+    if adaptiveSize.isMobile then
+        closeButton.MouseButton1Down:Connect(onHover)
+        closeButton.MouseButton1Up:Connect(onLeave)
+    end
+    
+    -- Запуск анимаций
+    slideInTween:Play()
+    slideInTween.Completed:Connect(function()
+        -- Запускаем таймер после появления
+        local data = notificationData[notificationFrame]
+        if data and data.progressTween then
+            data.progressTween:Play()
+        end
+    end)
+end
+
+-- Глобальные функции
+_G.ShowNotification = createNotification
+_G.ShowInfoNotification = function(title, message, duration)
+    createNotification(title, message, duration, "info")
+end
+_G.ShowSuccessNotification = function(title, message, duration)
+    createNotification(title, message, duration, "success")
+end
+_G.ShowWarningNotification = function(title, message, duration)
+    createNotification(title, message, duration, "warning")
+end
+_G.ShowErrorNotification = function(title, message, duration)
+    createNotification(title, message, duration, "error")
+end
+
+-- Demo with stacking system
+wait(1)
+createNotification("Nameless Hub", "First notification - improved positioning!", 8, "success")
+
+wait(2)
+createNotification("Second Notification", "Stack expands when clicked, last timer pauses", 8, "info")
+
+wait(2)
+createNotification("Third Notification", "Only last notification has active timer", 8, "warning")
